@@ -64,9 +64,9 @@
   <div class="row"><h2 style="margin:0">Per-chip health</h2><span class="sp"></span><span class="pill"><span class="dot {hsum.level}"></span>{hsum.text}</span></div>
   {#if hrows.length}<table class="ht"><thead><tr><th>Chip</th><th>State</th><th>GH/s</th><th>vs median</th><th>HW err</th><th>Temp</th><th>Nonces</th><th>Clock trim</th><th>Why</th></tr></thead><tbody>
     {#each hrows as r}<tr class:bad={r.state === 'weak'}><td class="mono">{r.n}</td><td><span class="tag {r.level}">{r.label}</span></td><td class="mono">{r.ghs.toFixed(0)}</td><td class="mono">{r.relPct.toFixed(0)}%</td>
-      <td class="mono {errLevel(r.errPct)}">{r.errPct.toFixed(2)}%</td><td class="mono">{r.temp?.toFixed(1) ?? '—'} °C</td><td class="mono">{r.nonces.toLocaleString()}</td>
+      <td class="mono {errLevel(r.errPct)}">{r.errPct.toFixed(2)}%</td><td class="mono">{r.temp != null ? r.temp.toFixed(1) + ' °C' : '— °C'}</td><td class="mono">{r.nonces.toLocaleString()}</td>
       <td class="mono">{r.applied ? r.applied + ' MHz' : r.trim ? r.trim + ' MHz (pending)' : '—'}</td><td class="small mute">{r.reason || ''}</td></tr>{/each}</tbody></table>{/if}
-  <div class="mute small">Per chip on BM1370: hashrate (chip counter), hardware errors, temperature and nonce count, plus an optional clock trim. Global: the core voltage (one rail for all 8 chips), profiles, governor and auto-tune. A weak chip makes auto-tune back off one step and stop climbing; with auto-tune off nothing changes on its own.</div>
+  <div class="mute small">Per chip on BM1370: hashrate (chip counter), hardware errors, temperature (only on boards with per-chip sensors; rev 3.1 shows —) and nonce count, plus an optional clock trim. Global: the core voltage (one rail for all 8 chips), profiles, governor and auto-tune. A weak chip makes auto-tune back off one step and stop climbing; with auto-tune off nothing changes on its own.</div>
   {#if hc}<div class="r2">
     <label class="f"><span>Flag a chip above this HW error %</span><input type="number" step="0.1" min="0.5" max="10" bind:value={hc.maxErrPct} /></label>
     <label class="f"><span>…or below this % of the median chip</span><input type="number" min="50" max="95" bind:value={hc.lowPct} /></label></div>

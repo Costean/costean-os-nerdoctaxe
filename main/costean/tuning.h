@@ -67,8 +67,11 @@ struct AutoTune {
     // Costean 2.0: one saved lock per profile (index = Profile value, 0 unused), so a schedule
     // switching ECO <-> STOCK <-> TURBO keeps each profile's tune instead of wiping it.
     // lockedMhz/Mv/Ghs/Jth above mirror the lock of the profile running now.
-    struct Slot { int mhz = 0, mv = 0; float ghs = 0, jth = 0; };
+    struct Slot { int mhz = 0, mv = 0; float ghs = 0, jth = 0; uint32_t trims = 0; };
     Slot locks[5];
+    // Costean 2.0.1: opt-in voltage raise while tuning (OFF by default)
+    bool raiseMv = false;
+    int maxTuneMv = 1200;          // default cap; never above 1250 or the board envelope
     void clearLocks() { for (auto &l : locks) l = Slot{}; lockedMhz = lockedMv = 0; lockedGhs = lockedJth = 0; }
 };
 
@@ -82,6 +85,11 @@ struct Telemetry {
     int weakChips = 0;     // chips flagged WEAK by ChipHealth (auto-tune backs off / never climbs)
     float ghs = 0;         // current hashrate in GH/s (searcher; ignored by Governor)
     float worstChipErrPct = 0;   // hardware error % of the worst chip (searcher)
+    // Costean 2.0.1: per-chip detail for the weak-chip trim / voltage-raise path (optional)
+    static constexpr int kChips = 16;
+    int nChips = 0;              // entries valid in chipErrPct (0 = not reported)
+    float chipErrPct[kChips] = {};
+    uint16_t weakMask = 0;       // bit i = chip i flagged WEAK by ChipHealth
 };
 
 enum class GovState : uint8_t { HOLD = 0, THROTTLED = 1, TUNING_UP = 2, BACKED_OFF = 3 };
@@ -142,11 +150,21 @@ struct SearchConfig {
     int chips = 8;                        // expected GH/s = MHz * 2.04 * chips
     int maxClimbMhz = 0;                  // never test above this clock (0 = envelope max)
     float maxChipErrPct = 2.0f;           // worst single chip hardware error ceiling
+    // Costean 2.0.1: opt-in "Allow voltage increase while tuning" (OFF by default).
+    // A climb step that fails only on errors / rejects / low hashrate / a weak chip first
+    // trims the weak chip's clock (-25 MHz steps, at most -75 MHz), then raises the shared
+    // core voltage +stepMv and retests the same clock, up to the cap. Never near a thermal or
+    // power limit, never without valid temperatures.
+    static constexpr int kHardMaxTuneMv = 1250;
+    bool raiseMv = false;
+    int maxTuneMv = 1200;
+    int chipTrimMaxSteps = 3;             // -75 MHz
 };
 
 struct SearchLock {
     int mhz = 0, mv = 0;
     float ghs = 0, jth = 0;
+    uint32_t trims = 0;   // Costean 2.0.1: searcher per-chip trims, 2 bits per chip (steps of -25 MHz)
     bool valid() const { return mhz > 0 && mv > 0; }
 };
 
@@ -158,7 +176,8 @@ struct SearchStep {
 
 // Host-tested auto-tune searcher. Sits beside the Governor: this class proposes a
 // point, the Governor still enforces the protective limits. Voltage is never raised
-// above the profile (start) voltage. No flash or NVS I/O lives here.
+// above the profile (start) voltage unless the opt-in raiseMv is on (then never above
+// voltCap()). No flash or NVS I/O lives here.
 class Searcher {
   public:
     static constexpr int kLog = 8;
@@ -195,6 +214,12 @@ class Searcher {
     bool enabled() const { return m_cfg.enabled; }
     const SearchConfig &config() const { return m_cfg; }
     OpPoint clamp(const OpPoint &p) const;
+    // Costean 2.0.1
+    int voltCap() const;                       // highest mV a trial may use (start mV when raiseMv is off)
+    int chipTrimSteps(int chip) const { return chip >= 0 && chip < Telemetry::kChips ? m_chipTrim[chip] : 0; }   // <= 0
+    bool raised() const { return m_start.mv && m_trial.mv > m_start.mv; }
+    static uint32_t packTrims(const int *steps, int n);
+    static int trimOf(uint32_t packed, int chip);
 
   private:
     enum class Mode : uint8_t { Climb, Trim, Watch };
@@ -223,12 +248,35 @@ class Searcher {
     char m_note[96] = "";
     SearchStep m_log[kLog]{};
     int m_nlog = 0;
+    // Costean 2.0.1 voltage raise / weak-chip trim
+    Telemetry m_lastTel{};
+    float m_accChipErr[Telemetry::kChips] = {};
+    uint16_t m_accWeakMask = 0;
+    int m_accNChips = 0;
+    int m_chipTrim[Telemetry::kChips] = {};   // searcher trims (steps, <= 0)
+    int m_trimChip = -1;          // chip being retested after a trim at this clock
+    int m_trimNow = 0;            // trim steps added at this clock
+    bool m_trimTried = false;     // the trim path ran at this clock
+    float m_trimRefGhs = 0;       // total GH/s of the failing window before the trim
+    int m_climbMv = 0;            // voltage the climb runs at (start mV or raised)
+    int m_trimTop = 0;            // voltage the current voltage trim started from
+    bool m_raiseBlocked = false;  // a limit was hit while raised: no more raises this search
+    SearchLock m_baseBest{};      // best point at or below the start voltage
+
+    SearchLock mk(float ghs, float jth) const;
+    void loadTrims(uint32_t packed);
+    void resetRaise();
+    int targetChip() const;
+    float chipErrAvg(int chip) const;
+    bool tryRecover(float ghs, const char *why, uint64_t now);
+    bool raiseVolts(const char *why, uint64_t now);
+    bool judgeChipTrim(float ghs, uint64_t now);   // true = handled (retest or path change)
 
     void resetAccum();
     void beginWarmup(uint64_t now);
     void addSample(const Telemetry &t);
     void evaluate(uint64_t now);
-    void failPoint(const char *why, uint64_t now);
+    void failPoint(const char *why, uint64_t now, bool limit = false);
     void succeedClimb(float ghs, float jth, bool nearWall, uint64_t now);
     void succeedTrim(float ghs, float jth, uint64_t now);
     void succeedWatch(float ghs, float jth, uint64_t now);

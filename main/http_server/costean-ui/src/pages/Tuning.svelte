@@ -1,7 +1,7 @@
 <script>
   // Profiles, protective limits and the careful auto-tune. Every write goes through the confirm dialog.
   import { app, applyCostean } from '../lib/store.svelte.js';
-  import { PROFILES, profileLabel, governorText, TUNER_GOALS, tunerPhase, validateTune, tunePatch } from '../lib/costean.js';
+  import { PROFILES, profileLabel, governorText, TUNER_GOALS, tunerPhase, validateTune, tunePatch, effectiveTuneCap, stepKind, raiseText, TUNE_MV_DEFAULT, TUNE_MV_HARD_MAX } from '../lib/costean.js';
   import { clone } from '../lib/form.js';
   let st = $derived(app.costean?.status), cfg = $derived(app.costean?.config);
   let g = $derived(governorText(st));
@@ -9,7 +9,7 @@
   let tuneErr = $derived(at ? validateTune(at, cfg?.limits?.power) : null);
   const goalMeta = $derived(TUNER_GOALS.find(x => x.id === (at?.goal || tu?.goal)) || TUNER_GOALS[0]);
   let lim = $state(null), at = $state(null);
-  $effect(() => { if (cfg && !lim) { lim = clone(cfg.limits); at = clone({ maxErrorPct: 1, maxRejectPct: 1, goal: 'efficiency', ...cfg.autotune, powerCap: cfg.autotune.powerCap || Math.min(180, cfg.limits.power) }); } });
+  $effect(() => { if (cfg && !lim) { lim = clone(cfg.limits); at = clone({ maxErrorPct: 1, maxRejectPct: 1, goal: 'efficiency', raiseMv: false, maxTuneMv: TUNE_MV_DEFAULT, ...cfg.autotune, powerCap: cfg.autotune.powerCap || Math.min(180, cfg.limits.power) }); } });
   let d = $derived(app.dash), t = $derived(d?.thermal || {}), pw = $derived(d?.power || {});
   async function pick(id) {
     const turbo = id === 'turbo';
@@ -20,8 +20,19 @@
     if (tuneErr) return;
     const p = tunePatch(at, enable ?? cfg.autotune.enabled);
     const on = p.autotune.enabled && !cfg.autotune.enabled;
+    const raiseOn = p.autotune.raiseMv && !cfg.autotune.raiseMv;
+    if (!on && raiseOn) {
+      if (await applyCostean(p, 'Allow voltage increase while tuning', { danger: true, phrase: 'VOLTS', warn: `While a trial clock fails only on errors, rejects, low hashrate or a weak chip, auto-tune first trims that chip's clock (-25 MHz steps, at most -75 MHz), then raises the shared core voltage by 10 mV and retests, up to ${effectiveTuneCap(p.autotune.maxTuneMv, tu?.envMaxMv, st?.target?.mv)} mV. Never with missing temperatures, never within 2 °C of the ${st?.effectiveLimits?.chipTemp} °C chip / ${st?.effectiveLimits?.vrTemp} °C regulator limits or near the power limit; a limit hit drops straight back to the profile voltage. More voltage means more heat and power.` })) at = null;
+      return;
+    }
     const ceil = tu?.climbCeilMhz || st?.presets?.turbo?.mhz;
     if (await applyCostean(p, on ? 'Turn on auto-tune' : 'Save auto-tune settings', on ? { danger: true, phrase: 'AUTO-TUNE', warn: `Auto-tune tests your 8 chips from the active profile: 25 MHz steps up to ${ceil} MHz at most, never above the profile voltage, then trims voltage in 10 mV steps (not below ${tu?.minMv || 1100} mV) and keeps a 10 mV margin. A window fails on heat, power, errors over the ceiling, any chip over 2 % errors or a weak chip. The limits still throttle first and the stock overheat shutdown turns auto-tune off.` } : {})) at = null;
+  }
+  let capNow = $derived(at ? effectiveTuneCap(at.maxTuneMv, tu?.envMaxMv ?? st?.envelope?.maxMv, st?.target?.mv) : 0);
+  let upTxt = $derived(raiseText(tu));
+  async function toggleRaise() {
+    if (at.raiseMv) { at.raiseMv = false; return; }
+    at.raiseMv = true;
   }
   const bar = (v, l) => Math.min(100, Math.max(0, (v || 0) / (l || 1) * 100));
 </script>
@@ -40,7 +51,8 @@
     <div class="row"><span class="tag {tp.level === 'warn' ? 'warn' : 'ok'}" data-testid="tuner-pill">{tp.pill}</span><span class="mute small">{goalMeta.label}</span></div>
     <div class="mute small">{tp.text}</div>
   </div>
-  <div class="cell"><div class="eyebrow">Trial point</div><div class="big mono">{tu.trialMhz}<small> MHz</small></div><div class="mute small mono">{tu.trialMv} mV · ceiling {tu.climbCeilMhz} MHz</div></div>
+  <div class="cell"><div class="eyebrow">Trial point</div><div class="big mono">{tu.trialMhz}<small> MHz</small></div><div class="mute small mono">{tu.trialMv} mV{#if upTxt} <span class="tag up" data-testid="tuner-raise">{upTxt}</span>{/if} · ceiling {tu.climbCeilMhz} MHz</div>
+    {#if tu.raiseMv}<div class="mute small mono" data-testid="tuner-cap">volts: up to {tu.voltCapMv} mV{#if !tu.tempsValid} · no temps, no raise{/if}{#if tu.chipTrimMhz?.some(x => x < 0)} · chip trim {tu.chipTrimMhz.map((x, i) => x < 0 ? `#${i + 1} ${x}` : '').filter(Boolean).join(' ')} MHz{/if}</div>{/if}</div>
   <div class="cell"><div class="eyebrow">Live efficiency</div><div class="big mono" style="color:var(--acc2)">{tu.jth ? tu.jth.toFixed(1) : '—'}<small> J/TH</small></div><div class="mute small">{tu.ghs ? (tu.ghs / 1000).toFixed(2) + ' TH/s, 8 chips' : ''}</div></div>
   <div class="cell grow">
     <div class="row"><div class="eyebrow">Window</div><span class="sp"></span><span class="mono small">{tu.progress ?? 0}%</span></div>
@@ -75,7 +87,7 @@
   </div>
   <div class="card c-blue fm" data-testid="autotune">
     <div class="row"><h2>Auto-tune</h2><span class="sp"></span><span class="tag {cfg.autotune.enabled ? 'ok' : ''}">{cfg.autotune.enabled ? 'on' : 'off (default)'}</span></div>
-    <div class="small">Searches from the <b>active profile</b> on <b>your</b> 8 chips. It never raises voltage and never climbs past the Turbo clock ({tu?.climbCeilMhz ?? st.presets.turbo?.mhz} MHz on this board). Then it trims voltage down and keeps a 10 mV margin. The protective limits still throttle first.</div>
+    <div class="small">Searches from the <b>active profile</b> on <b>your</b> 8 chips. {at?.raiseMv ?? cfg.autotune.raiseMv ? 'It may raise voltage in 10 mV steps (see below)' : 'It never raises voltage'} and never climbs past the Turbo clock ({tu?.climbCeilMhz ?? st.presets.turbo?.mhz} MHz on this board). Then it trims voltage down and keeps a 10 mV margin. The protective limits still throttle first.</div>
     {#if at}
     <div class="f">
       <span style="font-weight:600">Goal</span>
@@ -90,6 +102,16 @@
       <span class="mute small">Cannot exceed the {cfg.limits.power} W board power limit. The search stops 5 % early.</span>
     </label>
     {/if}
+    <div class="f raise" data-testid="raise-mv">
+      <label class="row chk"><input type="checkbox" checked={at.raiseMv} onchange={toggleRaise} data-testid="raise-toggle" /><b>Allow voltage increase while tuning</b><span class="sp"></span><span class="tag {at.raiseMv ? 'warn' : ''}">{at.raiseMv ? 'on' : 'off (default)'}</span></label>
+      {#if at.raiseMv}
+      <label class="f" data-testid="max-tune-mv"><span>Max tuning voltage (mV)</span>
+        <input type="number" min="1100" max={TUNE_MV_HARD_MAX} step="10" bind:value={at.maxTuneMv} />
+        <span class="mute small">Default {TUNE_MV_DEFAULT} mV, hard ceiling {TUNE_MV_HARD_MAX} mV, never above this board's {tu?.envMaxMv ?? st.envelope?.maxMv} mV. Effective cap now: <b class="mono">{capNow} mV</b>.</span>
+      </label>
+      {/if}
+      <div class="mute small">When a trial clock fails only on errors, rejects, low hashrate or a weak chip, the weak chip's own clock is trimmed first (-25 MHz steps, at most -75 MHz). Only if that does not get it under 2 % errors, or costs total hashrate, the shared core voltage goes up 10 mV and the same clock is retested. Never with missing temperatures, within 2 °C of the chip / regulator limits or near the power limit; a limit hit drops straight back to the profile voltage. After locking it still trims voltage down with a 10 mV margin. <b>Best efficiency</b> keeps extra volts only when J/TH still improves.</div>
+    </div>
     <div class="r2">
       <label class="f"><span>Window fails above chip errors %</span><input type="number" step="0.1" min="0.2" max="3" bind:value={at.maxErrorPct} /></label>
       <label class="f"><span>Window fails above rejects %</span><input type="number" step="0.1" min="0.2" max="5" bind:value={at.maxRejectPct} /></label>
@@ -101,7 +123,7 @@
       <div class="eyebrow">Step log</div>
       <table>
         <thead><tr><th>Point</th><th>J/TH</th><th>Result</th></tr></thead>
-        <tbody>{#each tu.steps as s}<tr><td class="mono">{s.mhz} / {s.mv}</td><td class="mono">{s.jth?.toFixed(1)}</td><td>{s.result}</td></tr>{/each}</tbody>
+        <tbody>{#each tu.steps as s}{@const k = stepKind(s.result)}<tr class="k-{k}" data-kind={k}><td class="mono">{s.mhz} / {s.mv}</td><td class="mono">{s.jth?.toFixed(1)}</td><td>{#if k === 'up'}<span class="tag up">▲ mV</span> {:else if k === 'trim'}<span class="tag teal">chip</span> {/if}{s.result}</td></tr>{/each}</tbody>
       </table>
     </div>
     {/if}
@@ -121,6 +143,7 @@
 .preset b{font-size:16px}.pt{font-size:20px;font-weight:800}.pt small{font-size:11px;color:var(--mute)}
 .fm{display:grid;gap:12px;align-content:start}.r2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .lim{display:grid;gap:4px}.lim input{flex:1;accent-color:var(--acc)}.val{min-width:60px;text-align:right}
+.tag.up{background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn)}.raise{border-top:1px solid var(--line,#2a3140);padding-top:10px}.raise .chk{gap:8px;align-items:center;cursor:pointer}.slog tr.k-up td{color:var(--warn)}.slog tr.k-limit td{color:var(--mute)}
 .tuner-strip{display:flex;gap:24px;flex-wrap:wrap;align-items:end}.tuner-strip .cell{display:grid;gap:3px}.tuner-note{margin:-6px 4px 0}
 .tbar{height:6px;border-radius:4px;background:#0e1013;overflow:hidden;border:1px solid var(--line)}.tbar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2))}
 .slog{display:grid;gap:6px}.slog table{font-size:12px}.slog td,.slog th{padding:5px 6px;text-align:left}.seg.wrap{flex-wrap:wrap}

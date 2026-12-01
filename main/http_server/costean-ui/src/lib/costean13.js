@@ -45,7 +45,7 @@ export function sv2Text(s) {
 /** Per-chip rows for the health table, from status.chipHealth. */
 export const CHIP_STATE = { ok: ['ok', 'OK'], watch: ['warn', 'Watch'], weak: ['crit', 'Weak'], warmup: ['mute', 'Warm-up'] };
 export function chipRows(ch) {
-  return (ch?.chips || []).map((c, i) => ({ i, n: i + 1, ghs: c.ghs || 0, errPct: c.errPct || 0, relPct: c.relPct || 0, temp: c.temp, nonces: c.nonces || 0,
+  return (ch?.chips || []).map((c, i) => ({ i, n: i + 1, ghs: c.ghs || 0, errPct: c.errPct || 0, relPct: c.relPct || 0, temp: typeof c.temp === 'number' && c.temp > 0 ? c.temp : null, nonces: c.nonces || 0,
     state: c.state || 'warmup', level: (CHIP_STATE[c.state] || CHIP_STATE.warmup)[0], label: (CHIP_STATE[c.state] || CHIP_STATE.warmup)[1],
     reason: c.reason || '', trim: c.trimMhz || 0, applied: c.appliedTrimMhz || 0 }));
 }

@@ -40,5 +40,8 @@ struct OctaData {
     uint8_t tunePhase, tuneProgress;
     int tuneMhz, tuneMv;
     float tuneJth;
+    // Costean 2.0.1: opt-in voltage raise while tuning
+    bool tuneRaiseOn;
+    int tuneRaiseMv;       // mV above the profile right now (0 = not raised)
 };
 void octa_fill(OctaData &d);

@@ -108,6 +108,7 @@ void cfgToJson(const Cfg &c, JsonObject o, bool secrets = false)
     a["enabled"] = c.autotune.enabled;
     a["maxErrorPct"] = c.autotune.maxErrorPct; a["maxRejectPct"] = c.autotune.maxRejectPct;
     a["goal"] = tuneGoalName(c.autotune.goal); a["powerCap"] = c.autotune.powerCapW;
+    a["raiseMv"] = c.autotune.raiseMv; a["maxTuneMv"] = c.autotune.maxTuneMv;   // Costean 2.0.1
     if (c.autotune.lockedMhz > 0) {
         a["lockedMhz"] = c.autotune.lockedMhz; a["lockedMv"] = c.autotune.lockedMv;
         a["lockedGhs"] = c.autotune.lockedGhs; a["lockedJth"] = c.autotune.lockedJth;
@@ -120,6 +121,7 @@ void cfgToJson(const Cfg &c, JsonObject o, bool secrets = false)
             if (sl.mhz <= 0) continue;
             JsonObject o2 = L[profileName((Profile) p)].to<JsonObject>();
             o2["mhz"] = sl.mhz; o2["mv"] = sl.mv; o2["ghs"] = sl.ghs; o2["jth"] = sl.jth;
+            if (sl.trims) o2["trims"] = sl.trims;
         }
     }
     JsonObject s = o["schedule"].to<JsonObject>();
@@ -175,6 +177,9 @@ const char *cfgFromJson(Cfg &c, JsonVariantConst o, bool fromNvs = false)
             c.autotune.goal = tuneGoalFromName(g);
         }
         if (a["powerCap"].is<int>()) { int v = a["powerCap"]; if (v != 0 && (v < 40 || v > 280)) return "power cap must be 0 (limit) or 40-280 W"; c.autotune.powerCapW = v; }
+        // Costean 2.0.1: opt-in voltage raise while tuning, cap 1100-1250 mV (board envelope applies on top)
+        if (a["raiseMv"].is<bool>()) c.autotune.raiseMv = a["raiseMv"];
+        if (a["maxTuneMv"].is<int>()) { int v = a["maxTuneMv"]; if (v < 1100 || v > SearchConfig::kHardMaxTuneMv) return "max tuning voltage must be 1100-1250 mV"; c.autotune.maxTuneMv = v; }
         // the locked point is written by the firmware only (NVS), never by a web patch
         if (fromNvs && a["lockedMhz"].is<int>() && a["lockedMv"].is<int>()) {
             c.autotune.lockedMhz = a["lockedMhz"]; c.autotune.lockedMv = a["lockedMv"];
@@ -187,6 +192,7 @@ const char *cfgFromJson(Cfg &c, JsonVariantConst o, bool fromNvs = false)
                 AutoTune::Slot &sl = c.autotune.locks[(int) p];
                 sl.mhz = kv.value()["mhz"]; sl.mv = kv.value()["mv"];
                 sl.ghs = kv.value()["ghs"] | 0.0f; sl.jth = kv.value()["jth"] | 0.0f;
+                sl.trims = kv.value()["trims"] | 0u;
             }
         }
     }
@@ -328,6 +334,8 @@ SearchConfig searchConfig(Board *b)
     sc.maxRejectPct = s_cfg.autotune.maxRejectPct;
     sc.chips = b && b->getAsicCount() > 0 ? b->getAsicCount() : 8;
     sc.maxClimbMhz = s_climbCeil;
+    sc.raiseMv = s_cfg.autotune.raiseMv;
+    sc.maxTuneMv = s_cfg.autotune.maxTuneMv;
     return sc;
 }
 
@@ -398,6 +406,17 @@ void readTelemetry(Board *b)
     }
     t.rejectPct = s_rejPct;
     t.weakChips = s_chip.weakCount();
+    // Costean 2.0.1: per-chip errors and WEAK flags for the weak-chip trim / voltage-raise path
+    {
+        int n = std::min(b->getAsicCount(), (int) Telemetry::kChips);
+        n = std::min(n, s_chip.count());
+        t.nChips = n;
+        for (int i = 0; i < n; i++) {
+            float co = HASHRATE_MONITOR.getChipHashrate(i), ce = HASHRATE_MONITOR.getChipErrorRate(i);
+            t.chipErrPct[i] = co + ce > 1 ? 100.0f * ce / (co + ce) : 0;
+            if (s_chip.at(i).state == ChipState::WEAK) t.weakMask |= (uint16_t) (1u << i);
+        }
+    }
     s_tel = t;
 }
 
@@ -420,7 +439,8 @@ void chipAndAlerts(Board *b, uint64_t now)
             int t = s_chip.trimRequest(now);
             if (t >= 0) { s_chip.trimApplied(t, now); ESP_LOGW(TAG, "chip %d weak: trimming its clock to %d MHz below the board", t + 1, -25 * s_chip.trimSteps(t)); }
         }
-        for (int i = 0; i < n; i++) b->setChipTrimMhz(i, 25 * s_chip.trimSteps(i));
+        // the deeper of the chip-health trim (max -50) and the 2.0.1 tuner trim (max -75) wins
+        for (int i = 0; i < n; i++) b->setChipTrimMhz(i, 25 * std::min(s_chip.trimSteps(i), s_search.chipTrimSteps(i)));
     }
     if (s_alertsDirty) {
         Lock l;
@@ -582,6 +602,8 @@ void costean_lcd_info(CosteanLcdInfo &o)
     o.tunePhase = (uint8_t) ph; o.tuneMhz = tr.mhz; o.tuneMv = tr.mv;
     o.tuneProgress = (uint8_t) std::max(0, std::min(100, s_search.progress()));
     o.tuneJth = s_search.liveJth();
+    o.tuneRaiseOn = s_search.config().raiseMv;
+    o.tuneRaiseMv = (ph != SearchPhase::OFF && s_target.mv > 0 && tr.mv > s_target.mv) ? tr.mv - s_target.mv : 0;
     if (s_sched.profileWindow >= 0) snprintf(o.window, sizeof o.window, "%s", s_cfg.schedule.windows[s_sched.profileWindow].name);
     else if (s_sched.lcdWindow >= 0) snprintf(o.window, sizeof o.window, "%s", s_cfg.schedule.windows[s_sched.lcdWindow].name);
     o.lcdMode = (uint8_t) s_sched.lcd;
@@ -594,7 +616,7 @@ void costean_lcd_info(CosteanLcdInfo &o)
         ChipState st = s_chip.at(i).state;
         if (st == ChipState::WEAK) o.weakMask |= (uint16_t) (1u << i);
         else if (st == ChipState::WATCH) o.watchMask |= (uint16_t) (1u << i);
-        if (s_chip.at(i).trimSteps < 0) o.trimMask |= (uint16_t) (1u << i);
+        if (s_chip.at(i).trimSteps < 0 || s_search.chipTrimSteps(i) < 0) o.trimMask |= (uint16_t) (1u << i);
     }
 }
 
@@ -642,6 +664,15 @@ void costean_status_json(JsonObject o)
         tu["progress"] = s_search.progress(); tu["note"] = s_search.note();
         tu["climbCeilMhz"] = s_climbCeil; tu["minMv"] = s_gov.envelope().minMv;
         tu["chips"] = s_search.config().chips; tu["maxChipErrPct"] = s_search.config().maxChipErrPct;
+        // Costean 2.0.1
+        tu["raiseMv"] = s_search.config().raiseMv; tu["maxTuneMv"] = s_search.config().maxTuneMv;
+        tu["voltCapMv"] = s_search.voltCap(); tu["hardMaxMv"] = SearchConfig::kHardMaxTuneMv;
+        tu["envMaxMv"] = s_gov.envelope().maxMv; tu["startMv"] = s_target.mv; tu["raised"] = s_search.raised();
+        tu["tempsValid"] = s_tel.chipTempC > 0 && s_tel.vrTempC > 0;
+        {
+            JsonArray tr = tu["chipTrimMhz"].to<JsonArray>();
+            for (int i = 0; i < s_search.config().chips && i < Telemetry::kChips; i++) tr.add(25 * s_search.chipTrimSteps(i));
+        }
         if (s_search.best().valid()) {
             JsonObject bb = tu["best"].to<JsonObject>();
             bb["mhz"] = s_search.best().mhz; bb["mv"] = s_search.best().mv; bb["ghs"] = s_search.best().ghs; bb["jth"] = s_search.best().jth;
@@ -667,11 +698,19 @@ void costean_status_json(JsonObject o)
         for (int i = 0; i < s_chip.count(); i++) {
             const ChipStat &c = s_chip.at(i);
             JsonObject x = arr.add<JsonObject>();
-            x["ghs"] = c.ghs; x["errPct"] = c.errPct; x["relPct"] = c.relPct; x["temp"] = c.tempC;
+            x["ghs"] = c.ghs; x["errPct"] = c.errPct; x["relPct"] = c.relPct;
+            // Costean 2.0.1: 0 = no per-chip sensor (rev 3.1 has no TMP451 mux): report null, not 0
+            if (c.tempC > 0) x["temp"] = c.tempC; else x["temp"] = nullptr;
             x["nonces"] = s_nonces[i]; x["state"] = chipStateName(c.state); x["reason"] = c.reason;
             x["trimMhz"] = 25 * c.trimSteps; x["appliedTrimMhz"] = b ? b->getChipTrimMhz(i) : 0;
         }
-        ch["perChip"] = "hashrate, errors, nonces, temperature, optional clock trim";
+        {
+            bool any = false;
+            for (int i = 0; i < s_chip.count(); i++) if (b && b->getChipTemp(i) > 0) any = true;
+            ch["tempSource"] = any ? "chip" : "board";   // board = per-chip sensors absent; limits use the board/ASIC sensor
+            ch["boardTemp"] = s_tel.chipTempC;
+        }
+        ch["perChip"] = "hashrate, errors, nonces, temperature (when the board has per-chip sensors), optional clock trim";
         ch["global"] = "core voltage (one rail), profiles, governor, auto-tune";
     }
     discordAlerter.statusJson(o["alerts"].to<JsonObject>());

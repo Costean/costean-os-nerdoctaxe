@@ -69,4 +69,21 @@ await run('setup', 8087, [
   ['v20-05-setup-password', '', async p => { await p.locator('[data-testid=net]').first().click(); await p.waitForTimeout(300); await p.fill('[data-testid=password]', 'short'); await p.click('[data-testid=connect]'); await p.waitForTimeout(300);
     return (await p.textContent('[data-testid=chosen]')).includes('DEMO-WIFI') && (await p.textContent('[data-testid=pw-err]')).includes('at least 8'); }],
 ]);
+// 2.0.1: opt-in voltage raise while tuning + rev 3.1 boards without per-chip temperature sensors
+await run('normal', 8086, [
+  ['v201-01-raise-setting-off', 'tuning', async p => (await p.textContent('[data-testid=raise-mv]')).includes('off (default)') && !(await p.locator('[data-testid=max-tune-mv]').count())],
+  ['v201-02-raise-setting-on', 'tuning', async p => { await p.check('[data-testid=raise-toggle]'); await p.waitForTimeout(300);
+    const t = await p.textContent('[data-testid=max-tune-mv]'); const v = await p.locator('[data-testid=max-tune-mv] input').inputValue();
+    await p.fill('[data-testid=max-tune-mv] input', '1300'); await p.waitForTimeout(300); const err = (await p.textContent('[data-testid=tune-err]')).includes('1100-1250 mV');
+    await p.fill('[data-testid=max-tune-mv] input', '1200'); await p.waitForTimeout(300);
+    return v === '1200' && t.includes('hard ceiling 1250 mV') && t.includes('Effective cap now: 1200 mV') && err && !(await p.locator('[data-testid=tune-err]').count()); }],
+]);
+await run('raise', 8085, [
+  ['v201-03-tuning-raise-retest', 'tuning', async p => (await p.textContent('[data-testid=tuner-raise]')).includes('+10 mV retest') && (await p.textContent('[data-testid=tuner-cap]')).includes('up to 1200 mV')
+    && (await p.locator('[data-testid=step-log] tr[data-kind=up]').count()) === 1 && (await p.locator('[data-testid=step-log] tr[data-kind=trim]').count()) === 4
+    && (await p.textContent('[data-testid=raise-mv]')).includes('on')],
+  ['v201-04-dashboard-no-chip-temps', 'dashboard', async p => { const ts = await p.locator('[data-testid=chip-temp]').allTextContents();
+    return ts.length === 8 && ts.every(x => x.trim() === '— °C') && (await p.textContent('[data-testid=no-chip-temps]')).includes('board/ASIC sensor') && (await p.textContent('[data-testid=dash-raise]')).includes('+10 mV'); }],
+  ['v201-05-mining-chip-health', 'mining', async p => { const b = await p.textContent('body'); return b.includes('— °C') && !b.includes('0.0 °C'); }],
+]);
 console.log(fail ? `FAIL ${fail}` : 'ALL OK'); process.exit(fail ? 1 : 0);

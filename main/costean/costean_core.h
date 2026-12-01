@@ -23,6 +23,9 @@ struct CosteanLcdInfo {
     int tuneMhz, tuneMv;
     uint8_t tuneProgress;  // 0-100 of the current window
     float tuneJth;
+    // Costean 2.0.1: opt-in voltage raise while tuning
+    bool tuneRaiseOn;      // the setting is on
+    int tuneRaiseMv;       // trial mV above the profile voltage right now (0 = not raised)
 };
 
 void costean_init();

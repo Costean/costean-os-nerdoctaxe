@@ -7,7 +7,7 @@
   import Chart from '../components/Chart.svelte';
   import { errPct, errLevel, errSummary } from '../lib/errors.js';
   import { chipRows, chipSummary } from '../lib/costean13.js';
-  import { tunerPhase, TUNER_GOALS } from '../lib/costean.js';
+  import { tunerPhase, TUNER_GOALS, chipTemp, raiseText } from '../lib/costean.js';
   let tu = $derived(app.costean?.status?.tuner), tp = $derived(tunerPhase(app.costean?.status));
   const goalLabel = $derived((TUNER_GOALS.find(g => g.id === tu?.goal) || TUNER_GOALS[0]).label);
   let ch = $derived(app.costean?.status?.chipHealth), hrows = $derived(chipRows(ch)), hsum = $derived(chipSummary(ch));
@@ -17,7 +17,9 @@
   let eff = $derived(efficiency(pw.watts, p.hashRate));
   let pool = $derived(activePool(d));
   let rec = $derived((app.tick, ring.a.slice(-180)));
-  let chips = $derived((p.chips || []).map((c, i) => ({ gh: c.hashRate || 0, err: c.errorHashRate || 0, ep: errPct(c.hashRate || 0, c.errorHashRate || 0), t: t.asicTemps?.[i] })));
+  let chips = $derived((p.chips || []).map((c, i) => ({ gh: c.hashRate || 0, err: c.errorHashRate || 0, ep: errPct(c.hashRate || 0, c.errorHashRate || 0), t: chipTemp(t.asicTemps?.[i]) })));
+  // Costean 2.0.1: rev 3.1 boards have no per-chip sensors (all 0): show '—' and say which sensor the limits use
+  let noChipT = $derived(chips.length > 0 && chips.every(c => c.t == null));
   let es = $derived(errSummary(p.chips || []));
   let avg = $derived(chips.length ? chips.reduce((a, c) => a + c.gh, 0) / chips.length : 0);
   const tc = v => v == null ? 'var(--mute)' : v >= 70 ? 'var(--crit)' : v >= 63 ? 'var(--warn)' : v >= 55 ? 'var(--ice)' : 'var(--acc)';
@@ -49,7 +51,7 @@
     <div class="eyebrow">Auto-tune</div>
     <div class="row"><span class="tag {tp.level === 'warn' ? 'warn' : 'ok'}">{tp.pill}</span><span class="mute small">{goalLabel}</span></div>
   </div>
-  <div class="cell"><div class="eyebrow">Point</div><div class="big mono">{tu.trialMhz}<small> MHz</small></div><div class="mute small mono">{tu.trialMv} mV</div></div>
+  <div class="cell"><div class="eyebrow">Point</div><div class="big mono">{tu.trialMhz}<small> MHz</small></div><div class="mute small mono">{tu.trialMv} mV{#if raiseText(tu)} <span class="tag warn" data-testid="dash-raise">{raiseText(tu)}</span>{/if}</div></div>
   <div class="cell"><div class="eyebrow">Efficiency</div><div class="big mono" style="color:var(--acc2)">{tu.jth ? tu.jth.toFixed(1) : '—'}<small> J/TH</small></div><div class="mute small">{tu.ghs ? (tu.ghs / 1000).toFixed(2) + ' TH/s' : ''}</div></div>
   <div class="cell grow"><div class="eyebrow">{tu.lock ? 'Locked point' : 'Best so far'}</div>
     <div class="small">{#if tu.lock}<b class="mono">{tu.lock.mhz} MHz @ {tu.lock.mv} mV</b> · {tu.lock.jth?.toFixed(1)} J/TH{:else if tu.best}<b class="mono">{tu.best.mhz} MHz @ {tu.best.mv} mV</b> · {tu.best.jth?.toFixed(1)} J/TH{:else}Still searching{/if}</div>
@@ -67,10 +69,11 @@
     <div class="chip" style:--c={tc(c.t)} class:weak class:bad={h?.state === 'weak'}>
       <div class="row"><span class="eyebrow">Chip {i + 1}</span><span class="sp"></span>{#if h && h.state !== 'ok'}<span class="tag {h.level}" title={h.reason}>{h.label}</span>{:else if !h && weak}<span class="warn small">weak</span>{/if}{#if h?.applied}<span class="tag teal">&nbsp;{h.applied} MHz</span>{/if}{#if c.ep > 2}<span class="crit small">&nbsp;high err</span>{/if}</div>
       <div class="gh">{c.gh.toFixed(0)}<small>GH/s</small></div>
-      <div class="row tl"><span class="tt" style:color={tc(c.t)}>{c.t?.toFixed(1) ?? '—'} °C</span><span class="sp"></span><span class="er {errLevel(c.ep)}">{c.err.toFixed(1)} GH/s · {c.ep.toFixed(2)}% err</span></div>
+      <div class="row tl"><span class="tt" style:color={tc(c.t)} data-testid="chip-temp">{c.t != null ? c.t.toFixed(1) + ' °C' : '— °C'}</span><span class="sp"></span><span class="er {errLevel(c.ep)}">{c.err.toFixed(1)} GH/s · {c.ep.toFixed(2)}% err</span></div>
       <div class="bar"><i style:width="{Math.min(100, avg ? c.gh / (avg * 1.2) * 100 : 0)}%"></i></div>
       {#if h}<div class="mute small mono nn">{h.nonces.toLocaleString()} nonces · {h.relPct.toFixed(0)}% of median</div>{/if}
     </div>{/each}</div>
+  {#if noChipT}<div class="mute small" data-testid="no-chip-temps">This board has no per-chip temperature sensors. Limits and auto-tune use the board/ASIC sensor (PKG max {t.asicTemp ? t.asicTemp.toFixed(1) + ' °C' : '—'}).</div>{/if}
 </section>
 <section class="grid g2">
   <div class="card c-ice"><h2>Hash trend</h2><Chart height={190} unit="GH/s" series={[{ name: 'Hashrate', color: '#d9733a', points: rec.map(x => ({ t: x.t, v: x.gh })) }]} /></div>

@@ -25,7 +25,7 @@ export function analyze(dash, settings) {
     hr.forEach((h, i) => { if (mean > 0 && h < mean * (1 - LIMITS.chipDevWarn)) add('warn', 'chip' + i, `ASIC #${i + 1} low hashrate`, `${h.toFixed(0)} GH/s vs ${mean.toFixed(0)} GH/s average (${((1 - h / mean) * 100).toFixed(0)}% below).`, 6); });
     chips.forEach((c, i) => { const tot = (c.hashRate || 0) + (c.errorHashRate || 0); if (tot > 0 && c.errorHashRate / tot > LIMITS.chipErrWarn) add('warn', 'chipErr' + i, `ASIC #${i + 1} error rate ${(c.errorHashRate / tot * 100).toFixed(1)}%`, 'Hardware errors above 2%. Voltage may be too low for this frequency.', 5); });
   }
-  const temps = t.asicTemps || [];
+  const temps = (t.asicTemps || []).filter(v => typeof v === 'number' && v > 0);   // 0 = no per-chip sensor
   if (temps.length > 1) { const mx = Math.max(...temps), mn = Math.min(...temps); if (mx - mn > 12) add('info', 'tempSpread', `Chip temperature spread ${(mx - mn).toFixed(1)}°C`, 'Uneven cooling or heatsink contact.', 3); }
   const pools = st.pools || [];
   if (pools.length && !pools.some(x => x.connected)) add('crit', 'pool', 'No pool connected', 'Check pool URL, port, TLS and network.', 30);

@@ -140,6 +140,10 @@ export function validateTune(at, powerLimit) {
   const e = Number(at.maxErrorPct), r = Number(at.maxRejectPct);
   if (!(e >= 0.2 && e <= 3)) return 'Chip error ceiling must be 0.2-3 %';
   if (!(r >= 0.2 && r <= 5)) return 'Reject ceiling must be 0.2-5 %';
+  if (at.raiseMv) {
+    const m = Number(at.maxTuneMv);
+    if (!Number.isInteger(m) || m < 1100 || m > TUNE_MV_HARD_MAX) return `Max tuning voltage must be 1100-${TUNE_MV_HARD_MAX} mV`;
+  }
   if (at.goal === 'power') {
     const c = Number(at.powerCap);
     if (!Number.isInteger(c) || c < 40 || c > (powerLimit || 280)) return `Power cap must be 40-${powerLimit || 280} W (not above the board power limit)`;
@@ -150,8 +154,32 @@ export function validateTune(at, powerLimit) {
 export function tunePatch(at, enabled) {
   const p = { enabled: !!enabled, goal: at.goal, maxErrorPct: Number(at.maxErrorPct), maxRejectPct: Number(at.maxRejectPct) };
   if (at.goal === 'power') p.powerCap = Number(at.powerCap);
+  p.raiseMv = !!at.raiseMv;
+  if (at.raiseMv) p.maxTuneMv = Number(at.maxTuneMv);
   return { autotune: p };
 }
+
+// ---------- Costean 2.0.1: opt-in voltage raise while tuning ----------
+export const TUNE_MV_DEFAULT = 1200, TUNE_MV_HARD_MAX = 1250;
+/** The cap the firmware will really use: min(your cap, 1250 mV, board list max), never below the profile. */
+export function effectiveTuneCap(maxTuneMv, envMaxMv, profileMv) {
+  let c = Math.min(Number(maxTuneMv) || TUNE_MV_DEFAULT, TUNE_MV_HARD_MAX, envMaxMv || TUNE_MV_HARD_MAX);
+  return profileMv && c < profileMv ? profileMv : c;
+}
+/** Step-log row kind: 'up' (+mV), 'trim' (per-chip trim), 'limit' (limit / cap), '' otherwise. */
+export function stepKind(result = '') {
+  if (/\+\d+ mV|\+mV/.test(result) && !/no J\/TH|cap reached|no \+mV/.test(result)) return 'up';
+  if (/^chip \d+ /.test(result)) return 'trim';
+  if (/cap reached|no \+mV|limit hit|near a limit|no J\/TH/.test(result)) return 'limit';
+  return '';
+}
+/** Strip text for a raised trial: '+10 mV retest' etc. ('' when not raised). */
+export function raiseText(tu) {
+  if (!tu?.raiseMv || !tu.startMv || !(tu.trialMv > tu.startMv)) return '';
+  return `+${tu.trialMv - tu.startMv} mV ${tu.phase === 'searching' || tu.phase === 'backoff' ? 'retest' : 'over profile'}`;
+}
+/** Per-chip temperature: null when the board has no per-chip sensor (reported as 0 / null). */
+export const chipTemp = v => (typeof v === 'number' && v > 0 ? v : null);
 
 /* Costean OS 2.0: one protocol selector per pool. 'v1' = Stratum V1, 'tls' = V1 over TLS,
  * 'v2' = Stratum V2 (Noise). Maps to the firmware's { protocol, tls } pair. */

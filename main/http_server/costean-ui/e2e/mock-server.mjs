@@ -1,7 +1,7 @@
 // Mock NerdOctAxe (shufps v1.1.2 API shape) serving clearly-labelled DEMO data. Never talks to a real device.
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import zlib from 'node:zlib'; import crypto from 'node:crypto';
 const PORT = +process.env.PORT || 8099, ROOT = path.resolve(process.env.DIST || 'dist/axe-os');
-const FW = process.env.FW_VERSION || '2.0.0-costean.1-preview';
+const FW = process.env.FW_VERSION || '2.0.1-costean.1-preview';
 export const writes = [];
 const S = { deviceModel: 'NerdOCTAXE-Gamma', asicModel: 'BM1370', version: FW, otp: false, apActive: false, can: { hasExtension: false, enabled: false },
   frequency: 700, coreVoltage: 1150, vrFrequency: 500000, defaultFrequency: 700, defaultCoreVoltage: 1150, defaultVrFrequency: 500000, ecoFrequency: 450, ecoCoreVoltage: 1100, absMinCoreVoltage: 1050, absMaxCoreVoltage: 1400,
@@ -15,22 +15,33 @@ const S = { deviceModel: 'NerdOCTAXE-Gamma', asicModel: 'BM1370', version: FW, o
   fans: [{ label: 'Fan 1', mode: 2, manualSpeed: 100, overheatTemp: 70, pid: { targetTemp: 55, p: 6, i: 0.1, d: 10 } }, { label: 'Fan 2', mode: 3, manualSpeed: 100, overheatTemp: 70, pid: { targetTemp: 55, p: 6, i: 0.1, d: 10 } }],
   invertFanPolarity: 1, pidUseMax: true, hostname: 'nerdoctaxe', ssid: 'DEMO-WIFI', mempoolCustom: false, mempoolUrl: '', flipScreen: 1, invertScreen: 0, autoScreenOff: 0 };
 const t0 = Date.now(); let sb = 2.1e5; const sessBest = () => { if (Math.random() < 0.18) sb = Math.max(sb, 10 ** (4.5 + Math.random() * 2.2)); return BLOCK ? 1.31e14 : sb; }; const rnd = (a, b) => a + Math.random() * (b - a);
-const chipBase = [1428, 1419, 1436, 1411, 1425, 1417, 1433, 1422]; const BLOCK = process.env.SCENARIO === 'block', FAILOVER = process.env.SCENARIO === 'failover', THROTTLE = process.env.SCENARIO === 'throttle';
+const chipBase = [1428, 1419, 1436, 1411, 1425, 1417, 1433, 1422]; if (process.env.SCENARIO === 'raise') chipBase[1] = 1430; const BLOCK = process.env.SCENARIO === 'block', FAILOVER = process.env.SCENARIO === 'failover', THROTTLE = process.env.SCENARIO === 'throttle';
 // v13 scenario: primary pool on Stratum V2 (Public Pool, standard channel), chip 6 weak, chip 3 watched, chip 2 trimmed, ntfy set
 const C2 = process.env.SCENARIO === 'v13';
 // 2.0 first-boot scenario: setup hotspot up, no Wi-Fi saved yet
 const SETUP = process.env.SCENARIO === 'setup'; if (SETUP) { S.apActive = true; S.ssid = ''; } if (C2) chipBase[5] = 1150;
 // 1.4 auto-tune scenarios: 'tune' = searching at 725 MHz, 'tunelock' = locked at 725 MHz / 1130 mV
 const TUNE = process.env.SCENARIO === 'tune', TLOCK = process.env.SCENARIO === 'tunelock';
+// 2.0.1 'raise' scenario: rev 3.1 board (no per-chip temperature sensors: all 0), chip 2 weak at 2.69 %,
+// voltage raise on: chip 2 trimmed -25 MHz did not help, +10 mV retest at 750 MHz / 1160 mV
+const RAISE = process.env.SCENARIO === 'raise';
+const R01 = { raiseMv: RAISE, maxTuneMv: 1200, voltCapMv: RAISE ? 1200 : 1150, hardMaxMv: 1250, envMaxMv: 1260, startMv: 1150, tempsValid: true, chipTrimMhz: [0, 0, 0, 0, 0, 0, 0, 0] };
 function tuner() {
-  if (!TUNE && !TLOCK) return { enabled: false, goal: 'efficiency', powerCap: 200, phase: 'off', trialMhz: 700, trialMv: 1150, jth: 0, ghs: 0, progress: 0, note: '', climbCeilMhz: 750, minMv: 1100, chips: 8, maxChipErrPct: 2, steps: [] };
+  if (RAISE) return { enabled: true, goal: 'hashrate', powerCap: 200, phase: 'searching', trialMhz: 750, trialMv: 1160, jth: 16.5, ghs: 11930, progress: 37,
+    note: 'Errors at 750 MHz: +10 mV, retesting at 1160 mV (cap 1200).', climbCeilMhz: 750, minMv: 1100, chips: 8, maxChipErrPct: 2, ...R01, raised: true,
+    best: { mhz: 725, mv: 1150, ghs: 11610, jth: 16.2 },
+    steps: [{ mhz: 700, mv: 1150, jth: 16.4, result: 'better hashrate' }, { mhz: 725, mv: 1150, jth: 16.2, result: 'better hashrate' },
+      { mhz: 750, mv: 1150, jth: 16.3, result: 'weak chip — stop' }, { mhz: 750, mv: 1150, jth: 16.3, result: 'chip 2 -25 MHz trim retest' },
+      { mhz: 750, mv: 1150, jth: 16.4, result: 'chip 2 -25 MHz trim retest' }, { mhz: 750, mv: 1150, jth: 16.4, result: 'chip 2 -25 MHz trim retest' },
+      { mhz: 750, mv: 1150, jth: 16.4, result: 'chip 2 trim not enough: undo' }, { mhz: 750, mv: 1160, jth: 16.4, result: '+10 mV retest' }] };
+  if (!TUNE && !TLOCK) return { enabled: false, goal: 'efficiency', powerCap: 200, phase: 'off', trialMhz: 700, trialMv: 1150, jth: 0, ghs: 0, progress: 0, note: '', climbCeilMhz: 750, minMv: 1100, chips: 8, maxChipErrPct: 2, ...R01, raised: false, steps: [] };
   const steps = [{ mhz: 700, mv: 1150, jth: 16.4, result: 'baseline stable' }, { mhz: 725, mv: 1150, jth: 16.1, result: 'better J/TH' }];
   if (TLOCK) steps.push({ mhz: 750, mv: 1150, jth: 16.3, result: 'worse J/TH (1 of 2)' }, { mhz: 775, mv: 1150, jth: 0, result: 'clock ceiling' },
     { mhz: 725, mv: 1140, jth: 15.8, result: 'trim stable' }, { mhz: 725, mv: 1130, jth: 15.6, result: 'trim stable' }, { mhz: 725, mv: 1120, jth: 15.5, result: 'one chip erroring — stop' });
   const best = { mhz: 725, mv: TLOCK ? 1130 : 1150, ghs: 11650, jth: TLOCK ? 15.6 : 16.1 };
   return { enabled: true, goal: 'efficiency', powerCap: 200, phase: TLOCK ? 'locked' : 'searching', trialMhz: TLOCK ? 725 : 750, trialMv: TLOCK ? 1130 : 1150,
     jth: TLOCK ? 15.6 : 16.2, ghs: TLOCK ? 11640 : 11980, progress: TLOCK ? 100 : 42, note: TLOCK ? 'Locked 725 MHz @ 1130 mV (1120 mV failed, +10 mV margin). Rechecking every 10 min.' : 'Testing 750 MHz @ 1150 mV. Started from 700 / 1150.',
-    climbCeilMhz: 750, minMv: 1100, chips: 8, maxChipErrPct: 2, best, ...(TLOCK ? { lock: best } : {}), steps };
+    climbCeilMhz: 750, minMv: 1100, chips: 8, maxChipErrPct: 2, ...R01, raised: false, best, ...(TLOCK ? { lock: best } : {}), steps };
 }
 const acc0 = () => 1060 + Math.floor((Date.now() - t0) / 1900), acc1 = () => 455 + Math.floor((Date.now() - t0) / 4400);
 function splitPools(hr) {
@@ -46,14 +57,14 @@ function costean() {
   const now = Math.floor(Date.now() / 1000), local = now - 5 * 3600;
   const min = Math.floor((local % 86400) / 60);
   const night = min >= 22 * 60 || min < 7 * 60;
-  const prof = THROTTLE ? 'stock' : CFG.profile;
+  const prof = THROTTLE || RAISE ? 'stock' : CFG.profile;
   const P = { eco: { mhz: 600, mv: 1100 }, stock: { mhz: 700, mv: 1150 }, turbo: { mhz: 750, mv: 1180 }, custom: { mhz: S.frequency, mv: S.coreVoltage } };
-  const applied = THROTTLE ? { mhz: 650, mv: 1150 } : TUNE ? { mhz: 750, mv: 1150 } : TLOCK ? { mhz: 725, mv: 1130 } : P[prof];
+  const applied = THROTTLE ? { mhz: 650, mv: 1150 } : RAISE ? { mhz: 750, mv: 1160 } : TUNE ? { mhz: 750, mv: 1150 } : TLOCK ? { mhz: 725, mv: 1130 } : P[prof];
   const nextMin = night ? 7 * 60 : 22 * 60; let next = local - (local % 86400) + nextMin * 60; if (next <= local) next += 86400;
   return { status: { activeProfile: prof, profileSource: 'user', target: P[prof], applied,
       governor: THROTTLE ? { state: 'throttled', reason: 'chip 68.5C over 66C', throttleSteps: 2, tuneSteps: 0, bestStableSteps: 0, errorPct: 0.41, rejectPct: 0.13, mining: true }
                          : { state: 'hold', reason: 'headroom ok', throttleSteps: 0, tuneSteps: 0, bestStableSteps: 0, errorPct: 0.38, rejectPct: 0.13, mining: true },
-      effectiveLimits: { chipTemp: CFG.limits.chipTemp, vrTemp: CFG.limits.vrTemp, power: CFG.limits.power }, presets: P, envelope: { minMhz: 400, maxMhz: 800, stepMhz: 25 },
+      effectiveLimits: { chipTemp: CFG.limits.chipTemp, vrTemp: CFG.limits.vrTemp, power: CFG.limits.power }, presets: P, envelope: { minMhz: 400, maxMhz: 800, stepMhz: 25, minMv: 1100, maxMv: 1260 },
       schedule: { clockValid: true, profileWindow: -1, lcdWindow: night && CFG.schedule.enabled ? 0 : -1, lcd: night ? 'dim' : 'normal', profile: 'none', localTime: local, dst: false, nextChangeLocal: next },
       zones: ['UTC', 'America/St_Johns', 'America/Halifax', 'America/New_York', 'America/Toronto', 'America/Chicago', 'America/Denver', 'America/Phoenix', 'America/Los_Angeles', 'America/Vancouver', 'Europe/London', 'Europe/Berlin', 'Europe/Helsinki'],
       failover: FAILOVER, poolMode: S.poolMode, maxPools: 4, designMaxPools: 4,
@@ -62,7 +73,7 @@ function costean() {
       sv2: C2 ? [{ state: 'ready', channel: 'standard', auth: 'authenticated', lastError: '', channelId: 3632, jobs: 41, ntimeRolls: 87, pdiff: 79626, forSec: 1260 }, { state: '', channel: '', auth: '', lastError: '', channelId: 0, jobs: 0, ntimeRolls: 0, pdiff: 0, forSec: 0 }]
                : [{ state: '' }, { state: '' }, { state: 'ready', channel: 'standard', auth: 'unverified', lastError: '', channelId: 7, jobs: 18, ntimeRolls: 33, pdiff: 2048, forSec: 640 }, { state: '' }] }, config: CFG };
 }
-const CFG = { profile: 'custom', limits: { chipTemp: 66, vrTemp: 78, power: 200 }, autotune: { enabled: TUNE || TLOCK, maxErrorPct: 1, maxRejectPct: 1, goal: 'efficiency', powerCap: 0, ...(TLOCK ? { lockedMhz: 725, lockedMv: 1130, lockedGhs: 11650, lockedJth: 15.6 } : {}) },
+const CFG = { profile: 'custom', limits: { chipTemp: 66, vrTemp: 78, power: 200 }, autotune: { enabled: TUNE || TLOCK || RAISE, maxErrorPct: 1, maxRejectPct: 1, goal: RAISE ? 'hashrate' : 'efficiency', powerCap: 0, raiseMv: RAISE, maxTuneMv: 1200, ...(TLOCK ? { lockedMhz: 725, lockedMv: 1130, lockedGhs: 11650, lockedJth: 15.6 } : {}) },
   schedule: { enabled: true, tz: 'America/New_York', windows: [
     { on: true, days: 127, start: 1320, end: 420, profile: 'none', lcd: 'dim', name: 'Night screen' },
     { on: true, days: 62, start: 0, end: 360, profile: 'eco', lcd: 'off', name: 'Quiet night' },
@@ -94,19 +105,20 @@ function chipHealth() {
     if (C2 && i === 5) { state = 'weak'; reason = `errors ${errPct.toFixed(1)}% > 2.0%, ${Math.round(c.hashRate / med * 100)}% of median`; }
     if (C2 && i === 2) { state = 'watch'; reason = 'errors rising'; }
     if (C2 && i === 1) { trimMhz = -25; appliedTrimMhz = -25; reason = 'trimmed after weak (recovered)'; }
-    return { ghs: +c.hashRate.toFixed(1), errPct: +errPct.toFixed(2), relPct: +(c.hashRate / med * 100).toFixed(1), temp: temps[i], nonces: 18400 + i * 37 + Math.floor((Date.now() - t0) / 900), state, reason, trimMhz, appliedTrimMhz }; });
-  return { weak: C2 ? 1 : 0, worst: C2 ? 5 : -1, expectedGhs: 1428, chips, perChip: 'hashrate, errors, nonces, temperature, optional clock trim', global: 'core voltage (one rail), profiles, governor, auto-tune' };
+    if (RAISE && i === 1) { state = 'weak'; reason = `errors ${errPct.toFixed(2)}% > 2.0%`; }
+    return { ghs: +c.hashRate.toFixed(1), errPct: +errPct.toFixed(2), relPct: +(c.hashRate / med * 100).toFixed(1), temp: RAISE ? null : temps[i], nonces: 18400 + i * 37 + Math.floor((Date.now() - t0) / 900), state, reason, trimMhz, appliedTrimMhz }; });
+  return { weak: C2 || RAISE ? 1 : 0, worst: C2 ? 5 : RAISE ? 1 : -1, expectedGhs: 1428, chips, tempSource: RAISE ? 'board' : 'chip', boardTemp: 61.2, perChip: 'hashrate, errors, nonces, temperature, optional clock trim', global: 'core voltage (one rail), profiles, governor, auto-tune' };
 }
 function dash(q) {
   const up = (Date.now() - t0) / 1000 + 3600 * 10 + 24 * 60;
-  const chips = chipBase.map((b, i) => ({ hashRate: b + rnd(-12, 12), errorHashRate: i === 5 ? (C2 ? rnd(34, 37) : rnd(13, 15)) : rnd(0.8, 2.6) }));
+  const chips = chipBase.map((b, i) => ({ hashRate: b + rnd(-12, 12), errorHashRate: RAISE && i === 1 ? rnd(39.2, 39.6) : i === 5 ? (C2 ? rnd(34, 37) : rnd(13, 15)) : rnd(0.8, 2.6) }));
   lastChips = chips;
   const hr = chips.reduce((a, c) => a + c.hashRate, 0);
-  const temps = [52.1, 53.4, 55.8, 56.2, 57.9, 59.7, 54.6, 51.9].map(t => +(t + rnd(-0.4, 0.4)).toFixed(1));
+  const temps = RAISE ? [0, 0, 0, 0, 0, 0, 0, 0] : [52.1, 53.4, 55.8, 56.2, 57.9, 59.7, 54.6, 51.9].map(t => +(t + rnd(-0.4, 0.4)).toFixed(1));
   const d = { demo: true, system: { uptime: Math.floor(up), shutdown: false, boardError: 0, overheatTemp: 70 },
     performance: { hashRateTimestamp: Date.now(), hashRate: hr, hashRate1m: hr * 0.995, hashRate10m: hr * 1.002, hashRate1h: hr * 0.998, hashRate1d: hr * 0.99, bestDiff: BLOCK ? 1.31e14 : 1.89e9, bestSessionDiff: sessBest(), sharesAccepted: 1512 + Math.floor((Date.now() - t0) / 1300), sharesRejected: 2, frequency: S.frequency, asicCount: 8, smallCoreCount: 2040, chips },
     power: { watts: +(hr / 1000 * 16.2 + rnd(-0.5, 0.5)).toFixed(1), min: 30, max: 200, voltage: 12.04, voltageMin: 11.5, voltageMax: 12.8, currentA: 12.6, currentAMin: 0, currentAMax: 25, coreVoltageActual: +(1.147 + rnd(-0.001, 0.001)).toFixed(3) },
-    thermal: { asicTemp: Math.max(...temps), vrTemp: +(63.4 + rnd(-0.3, 0.3)).toFixed(1), vrTempInt: +(69.1 + rnd(-0.3, 0.3)).toFixed(1), asicTemps: temps, fans: [{ speed: 58, rpm: 3920 }] },
+    thermal: { asicTemp: RAISE ? 61.2 : Math.max(...temps), vrTemp: +(63.4 + rnd(-0.3, 0.3)).toFixed(1), vrTempInt: +(69.1 + rnd(-0.3, 0.3)).toFixed(1), asicTemps: temps, fans: [{ speed: 58, rpm: 3920 }] },
     stratum: { poolMode: S.poolMode, activePoolMode: S.poolMode, usingFallback: false, splitFailover: FAILOVER, totalBestDiff: BLOCK ? 1.31e14 : 1.89e9, pools: splitPools(hr) },
     can: { hasExtension: false, enabled: false }, coinbase: { blockHeaders: [{ pool: 0, blockHeight: 924187, networkDifficulty: 1.27e14, scriptSig: '', coinbaseValueTotalSatoshis: 315871243, coinbaseValueUserSatoshis: 315871243, verificationOk: true, verificationFailCount: 0, verificationCheckCount: 41 }], pools: [] } };
   if (q.get('ts')) { const span = +q.get('historySpan') || 3600e3, n = Math.floor(span / 30000), H = { hashrate_1m: [], hashrate_10m: [], hashrate_1h: [], hashrate_1d: [], timestamps: [], vregTemp: [], asicTemp: [] };

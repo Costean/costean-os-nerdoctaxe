@@ -207,9 +207,63 @@ OpPoint Searcher::clamp(const OpPoint &p) const
     if (o.mhz < m_env.minMhz) o.mhz = m_env.minMhz;
     if (o.mv > m_env.maxMv) o.mv = m_env.maxMv;
     if (o.mv < m_env.minMv) o.mv = m_env.minMv;
-    // Best efficiency (and this searcher in general) never raises voltage above the profile.
-    if (m_start.mv && o.mv > m_start.mv) o.mv = m_start.mv;
+    // Never above the profile voltage, unless the opt-in raise is on (then never above voltCap()).
+    if (m_start.mv) {
+        int top = voltCap();
+        if (o.mv > top) o.mv = top;
+    }
     return o;
+}
+
+int Searcher::voltCap() const
+{
+    if (!m_cfg.raiseMv || m_raiseBlocked) return m_start.mv;
+    int cap = m_cfg.maxTuneMv;
+    if (cap > SearchConfig::kHardMaxTuneMv) cap = SearchConfig::kHardMaxTuneMv;
+    if (cap > m_env.maxMv) cap = m_env.maxMv;
+    return cap > m_start.mv ? cap : m_start.mv;
+}
+
+uint32_t Searcher::packTrims(const int *steps, int n)
+{
+    uint32_t p = 0;
+    for (int i = 0; i < n && i < Telemetry::kChips; i++) {
+        int v = -steps[i];
+        if (v < 0) v = 0;
+        if (v > 3) v = 3;
+        p |= (uint32_t) v << (2 * i);
+    }
+    return p;
+}
+
+int Searcher::trimOf(uint32_t packed, int chip)
+{
+    if (chip < 0 || chip >= Telemetry::kChips) return 0;
+    return -(int) ((packed >> (2 * chip)) & 3u);
+}
+
+SearchLock Searcher::mk(float ghs, float jth) const
+{
+    SearchLock L{m_trial.mhz, m_trial.mv, ghs, jth};
+    L.trims = packTrims(m_chipTrim, Telemetry::kChips);
+    return L;
+}
+
+void Searcher::loadTrims(uint32_t packed)
+{
+    for (int i = 0; i < Telemetry::kChips; i++) m_chipTrim[i] = m_cfg.raiseMv ? trimOf(packed, i) : 0;
+}
+
+void Searcher::resetRaise()
+{
+    m_trimChip = -1;
+    m_trimNow = 0;
+    m_trimTried = false;
+    m_trimRefGhs = 0;
+    m_raiseBlocked = false;
+    m_baseBest = SearchLock{};
+    m_climbMv = m_start.mv;
+    m_trimTop = 0;
 }
 
 void Searcher::configure(const Envelope &e, const Limits &l, const SearchConfig &c)
@@ -217,6 +271,8 @@ void Searcher::configure(const Envelope &e, const Limits &l, const SearchConfig 
     TuneGoal oldGoal = m_cfg.goal;
     int oldCap = m_cfg.powerCapW;
     bool wasOn = m_cfg.enabled;
+    bool oldRaise = m_cfg.raiseMv;
+    int oldMax = m_cfg.maxTuneMv;
     m_env = e;
     if (m_env.stepMhz <= 0) m_env.stepMhz = 25;
     m_lim = l;
@@ -227,13 +283,25 @@ void Searcher::configure(const Envelope &e, const Limits &l, const SearchConfig 
     if (m_cfg.warmupMs < 1) m_cfg.warmupMs = 1;
     if (m_cfg.windowMs < 1) m_cfg.windowMs = 1;
     if (m_cfg.watchMs < 1) m_cfg.watchMs = 1;
+    if (m_cfg.maxTuneMv > SearchConfig::kHardMaxTuneMv) m_cfg.maxTuneMv = SearchConfig::kHardMaxTuneMv;
+    if (m_cfg.maxTuneMv < m_env.minMv) m_cfg.maxTuneMv = m_env.minMv;
+    if (m_cfg.chipTrimMaxSteps < 0) m_cfg.chipTrimMaxSteps = 0;
+    if (m_cfg.chipTrimMaxSteps > 3) m_cfg.chipTrimMaxSteps = 3;   // hard cap: -75 MHz
     if (!m_cfg.enabled) {
+        for (auto &t : m_chipTrim) t = 0;   // tuner off: no tuner trims on any chip
         m_phase = SearchPhase::OFF;
         m_wait = Wait::Idle;
         return;
     }
     if (!wasOn) m_needStart = true;
     else if (oldGoal != m_cfg.goal || oldCap != m_cfg.powerCapW) restart();
+    else if (oldRaise != m_cfg.raiseMv || oldMax != m_cfg.maxTuneMv) {
+        // 2.0.1: turning the raise on keeps the current lock (the next search may use it).
+        // Turning it off, or lowering the cap under the running point, drops the extra volts now.
+        bool trims = false;
+        for (int t : m_chipTrim) trims |= t != 0;
+        if (m_start.mv && (m_trial.mv > voltCap() || (m_lock.valid() && m_lock.mv > voltCap()) || (!m_cfg.raiseMv && trims))) restart();
+    }
 }
 
 void Searcher::setLock(const SearchLock &lock)
@@ -241,6 +309,7 @@ void Searcher::setLock(const SearchLock &lock)
     m_lock = lock;
     m_best = lock;
     m_lockDirty = false;
+    loadTrims(lock.valid() ? lock.trims : 0);
 }
 
 void Searcher::switchProfile(const SearchLock &lockForNewProfile)
@@ -249,6 +318,7 @@ void Searcher::switchProfile(const SearchLock &lockForNewProfile)
     m_lock = lockForNewProfile;
     m_best = lockForNewProfile;
     m_lockDirty = false;
+    loadTrims(lockForNewProfile.valid() ? lockForNewProfile.trims : 0);
 }
 
 void Searcher::restart()
@@ -266,6 +336,8 @@ void Searcher::restart()
     m_note[0] = 0;
     m_liveJth = m_liveGhs = 0;
     m_progress = 0;
+    for (auto &t : m_chipTrim) t = 0;
+    resetRaise();
 }
 
 void Searcher::resetAccum()
@@ -273,6 +345,9 @@ void Searcher::resetAccum()
     m_accGhs = m_accPwr = m_accErr = m_accRej = m_accChip = 0;
     m_accWeak = 0;
     m_accN = 0;
+    for (auto &c : m_accChipErr) c = 0;
+    m_accWeakMask = 0;
+    m_accNChips = 0;
 }
 
 void Searcher::beginWarmup(uint64_t now)
@@ -295,6 +370,12 @@ void Searcher::addSample(const Telemetry &t)
     m_accRej += t.rejectPct;
     m_accChip += t.worstChipErrPct;
     if (t.weakChips > m_accWeak) m_accWeak = t.weakChips;
+    int n = t.nChips < Telemetry::kChips ? t.nChips : Telemetry::kChips;
+    if (n > 0) {
+        if (n > m_accNChips) m_accNChips = n;
+        for (int i = 0; i < n; i++) m_accChipErr[i] += t.chipErrPct[i];
+    }
+    m_accWeakMask |= t.weakMask;
     m_accN++;
 }
 
@@ -350,8 +431,24 @@ bool Searcher::errorsBad(const Telemetry &t) const
     return t.errorPct > m_cfg.maxErrorPct || t.rejectPct > m_cfg.maxRejectPct;
 }
 
+float Searcher::chipErrAvg(int chip) const
+{
+    if (chip < 0 || chip >= m_accNChips || !m_accN) return 0;
+    return m_accChipErr[chip] / m_accN;
+}
+
 bool Searcher::chipsBad() const
 {
+    if (m_cfg.raiseMv && m_accNChips > 0) {
+        // 2.0.1: a chip the searcher trimmed is judged on its own error rate (ChipHealth keeps
+        // the WEAK flag for minutes after it recovers); any other weak chip is still bad.
+        for (int i = 0; i < m_accNChips; i++) {
+            if (m_cfg.maxChipErrPct > 0 && chipErrAvg(i) > m_cfg.maxChipErrPct) return true;
+            if (((m_accWeakMask >> i) & 1) && m_chipTrim[i] == 0) return true;
+        }
+        if (m_accWeakMask == 0 && m_accWeak > 0) return true;
+        return false;
+    }
     if (m_accWeak > 0) return true;
     float worst = m_accN ? m_accChip / m_accN : 0;
     return m_cfg.maxChipErrPct > 0 && worst > m_cfg.maxChipErrPct;
@@ -401,7 +498,11 @@ void Searcher::applyLock(const SearchLock &L, uint64_t now, const char *why)
 
 void Searcher::startTrim(uint64_t now, const char *why)
 {
-    if (m_best.valid()) m_trial = clamp({m_best.mhz, m_start.mv ? m_start.mv : m_best.mv});
+    int top = m_start.mv ? m_start.mv : m_best.mv;
+    if (m_cfg.raiseMv && m_best.valid() && m_best.mv > top) top = m_best.mv;   // trim down from the raised point
+    if (m_best.valid()) m_trial = clamp({m_best.mhz, top});
+    m_trimTop = m_trial.mv;
+    m_trimChip = -1;
     m_preTrimGhs = m_best.ghs;
     m_didTrim = false;
     m_mode = Mode::Trim;
@@ -422,7 +523,8 @@ void Searcher::finishTrim(uint64_t now)
     OpPoint p = m_best.valid() ? OpPoint{m_best.mhz, m_best.mv} : m_trial;
     if (m_didTrim && m_cfg.trimMarginMv > 0) {
         p.mv += m_cfg.trimMarginMv;
-        if (m_start.mv && p.mv > m_start.mv) p.mv = m_start.mv;
+        int top = m_trimTop ? m_trimTop : m_start.mv;
+        if (top && p.mv > top) p.mv = top;
         p = clamp(p);
         logStep(p.mhz, p.mv, m_best.jth, "locked with 10 mV margin");
         setNotef("Locked %d MHz @ %d mV with a 10 mV margin.", p.mhz, p.mv);
@@ -437,14 +539,44 @@ void Searcher::finishTrim(uint64_t now)
     applyLock(L, now, m_note);
 }
 
-void Searcher::failPoint(const char *why, uint64_t now)
+void Searcher::failPoint(const char *why, uint64_t now, bool limit)
 {
     m_holdFail = true;
     logStep(m_trial.mhz, m_trial.mv, m_liveJth, why);
+    m_trimChip = -1;
+    // 2.0.1: a thermal / regulator / power limit (or a governor throttle) while the voltage is
+    // raised: drop straight back to the profile voltage and never raise again this search.
+    if (limit && m_cfg.raiseMv && m_start.mv && (m_trial.mv > m_start.mv || (m_lock.valid() && m_lock.mv > m_start.mv))) {
+        m_raiseBlocked = true;
+        m_climbMv = m_start.mv;
+        logStep(m_trial.mhz, m_start.mv, m_liveJth, "limit hit: volts back to profile");
+        if (m_mode == Mode::Climb) {
+            m_best = m_baseBest;
+            m_trial.mv = m_start.mv;
+        } else if (m_mode == Mode::Trim) {
+            m_trimTop = m_start.mv;
+            if (m_best.mv > m_start.mv) { m_best = m_baseBest; m_didTrim = false; }
+            m_trial.mv = m_start.mv;
+            if (!m_best.valid()) { m_mode = Mode::Climb; }
+        } else if (m_lock.valid()) {
+            m_lock.mv = m_start.mv < m_lock.mv ? m_start.mv : m_lock.mv;
+        }
+        if (m_mode == Mode::Climb && !m_best.valid()) {
+            int down = m_trial.mhz - m_cfg.stepMhz;
+            if (down < m_env.minMhz) down = m_env.minMhz;
+            m_trial = clamp({down, m_start.mv});
+            m_phase = SearchPhase::BACKOFF;
+            setNotef("Limit hit at raised voltage. Back to %d MHz / %d mV.", m_trial.mhz, m_trial.mv);
+            beginWarmup(now);
+            m_phase = SearchPhase::BACKOFF;
+            return;
+        }
+    }
     if (m_mode == Mode::Trim) {
         // undo this voltage; if a previous trim was good, finish with a margin
         int prev = m_trial.mv + m_cfg.stepMv;
-        if (m_start.mv && prev > m_start.mv) prev = m_start.mv;
+        int top = m_trimTop ? m_trimTop : m_start.mv;
+        if (top && prev > top) prev = top;
         if (prev > m_env.maxMv) prev = m_env.maxMv;
         m_trial.mv = prev;
         if (m_didTrim) {
@@ -504,6 +636,8 @@ void Searcher::failPoint(const char *why, uint64_t now)
 
 void Searcher::succeedClimb(float ghs, float jth, bool wall, uint64_t now)
 {
+    // 2.0.1: this point needed a voltage raise (above the best point so far / the profile)
+    bool raisedHere = m_cfg.raiseMv && m_trial.mv > (m_best.valid() ? m_best.mv : m_start.mv);
     bool better = false;
     if (!m_best.valid()) better = true;
     else if (m_cfg.goal == TuneGoal::EFFICIENCY) {
@@ -515,8 +649,16 @@ void Searcher::succeedClimb(float ghs, float jth, bool wall, uint64_t now)
     } else {
         if (ghs > m_best.ghs * 1.005f) better = true;
     }
+    if (raisedHere && m_cfg.goal == TuneGoal::EFFICIENCY && m_best.valid() && !better) {
+        // Best efficiency only keeps extra volts when J/TH still improves
+        logStep(m_trial.mhz, m_trial.mv, jth, "+mV: no J/TH gain");
+        m_climbMv = m_best.mv;
+        startTrim(now, "efficiency peaked");
+        return;
+    }
     if (better) {
-        m_best = {m_trial.mhz, m_trial.mv, ghs, jth};
+        m_best = mk(ghs, jth);
+        if (m_trial.mv <= m_start.mv) m_baseBest = m_best;
         m_worse = 0;
         logStep(m_trial.mhz, m_trial.mv, jth, m_cfg.goal == TuneGoal::EFFICIENCY ? "better J/TH" : "better hashrate");
     } else if (m_cfg.goal == TuneGoal::EFFICIENCY && m_worse >= kWorseBeforePeak) {
@@ -535,7 +677,11 @@ void Searcher::succeedClimb(float ghs, float jth, bool wall, uint64_t now)
     // Never climb when the first point was recorded as not-better and we're at max? handled.
     if (canClimb) {
         m_trial.mhz = next;
-        m_trial.mv = m_start.mv;   // hold the start voltage; never raise it
+        // hold the start voltage (or the raised one when the opt-in raise needed it)
+        m_trial.mv = (m_cfg.raiseMv && m_climbMv > m_start.mv) ? m_climbMv : m_start.mv;
+        m_trimTried = false;
+        m_trimNow = 0;
+        m_trimChip = -1;
         m_trial = clamp(m_trial);
         m_mode = Mode::Climb;
         setNotef("Testing %d MHz @ %d mV. Started from %d / %d.", m_trial.mhz, m_trial.mv, m_start.mhz, m_start.mv);
@@ -553,7 +699,8 @@ void Searcher::succeedTrim(float ghs, float jth, uint64_t now)
         return;
     }
     m_didTrim = true;
-    m_best = {m_trial.mhz, m_trial.mv, ghs, jth};
+    m_best = mk(ghs, jth);
+    if (m_trial.mv <= m_start.mv) m_baseBest = m_best;
     logStep(m_trial.mhz, m_trial.mv, jth, "trim, stable");
     int next = m_trial.mv - m_cfg.stepMv;
     if (next < m_env.minMv) {
@@ -567,7 +714,7 @@ void Searcher::succeedTrim(float ghs, float jth, uint64_t now)
 
 void Searcher::succeedWatch(float ghs, float jth, uint64_t now)
 {
-    m_best = {m_trial.mhz, m_trial.mv, ghs, jth};
+    m_best = mk(ghs, jth);
     if (!m_lock.valid() || m_lock.mhz != m_trial.mhz || m_lock.mv != m_trial.mv ||
         (jth > 0 && m_lock.jth <= 0)) {
         applyLock(m_best, now, "Watch window stable");
@@ -584,6 +731,109 @@ void Searcher::succeedWatch(float ghs, float jth, uint64_t now)
     }
 }
 
+// ---- Costean 2.0.1: weak-chip trim first, then +10 mV, for error-limited climb steps ----
+int Searcher::targetChip() const
+{
+    if (m_accNChips <= 0) return -1;
+    int best = -1;
+    float worst = -1;
+    for (int i = 0; i < m_accNChips; i++) {
+        bool weak = (m_accWeakMask >> i) & 1;
+        float e = chipErrAvg(i);
+        bool bad = weak || (m_cfg.maxChipErrPct > 0 && e > m_cfg.maxChipErrPct);
+        if (!bad || m_chipTrim[i] <= -m_cfg.chipTrimMaxSteps) continue;
+        if (e > worst) { worst = e; best = i; }
+    }
+    return best;
+}
+
+bool Searcher::tryRecover(float ghs, const char *why, uint64_t now)
+{
+    if (!m_cfg.raiseMv || m_raiseBlocked) return false;
+    const Telemetry &t = m_lastTel;
+    // valid temperatures only (board/ASIC sensor fallback counts), and never near any limit
+    if (!tempsKnown(t)) {
+        logStep(m_trial.mhz, m_trial.mv, m_liveJth, "no temps: no +mV");
+        return false;
+    }
+    if (overLimit(t) || nearWall(t)) {
+        logStep(m_trial.mhz, m_trial.mv, m_liveJth, "near a limit: no +mV");
+        return false;
+    }
+    int chip = m_trimTried ? -1 : targetChip();
+    if (chip >= 0) {
+        logStep(m_trial.mhz, m_trial.mv, m_liveJth, why);
+        m_chipTrim[chip]--;
+        m_trimChip = chip;
+        m_trimNow = 1;
+        m_trimTried = true;
+        m_trimRefGhs = ghs;
+        char b[48];
+        snprintf(b, sizeof b, "chip %d -25 MHz trim retest", chip + 1);
+        logStep(m_trial.mhz, m_trial.mv, m_liveJth, b);
+        setNotef("Chip %d is weak at %d MHz: trimming its clock %d MHz and retesting.", chip + 1, m_trial.mhz, 25 * m_chipTrim[chip]);
+        m_mode = Mode::Climb;
+        beginWarmup(now);
+        return true;
+    }
+    return raiseVolts(why, now);
+}
+
+bool Searcher::raiseVolts(const char *why, uint64_t now)
+{
+    int next = m_trial.mv + m_cfg.stepMv;
+    if (next > voltCap()) {
+        logStep(m_trial.mhz, m_trial.mv, m_liveJth, "+mV cap reached");
+        return false;
+    }
+    if (why) logStep(m_trial.mhz, m_trial.mv, m_liveJth, why);
+    m_trial.mv = next;
+    m_climbMv = next;
+    logStep(m_trial.mhz, m_trial.mv, m_liveJth, "+10 mV retest");
+    setNotef("Errors at %d MHz: +%d mV, retesting at %d mV (cap %d).", m_trial.mhz, m_cfg.stepMv, m_trial.mv, voltCap());
+    m_mode = Mode::Climb;
+    beginWarmup(now);
+    return true;
+}
+
+// After a chip trim at this clock: the chip is fixed when it is under its error ceiling and the
+// total hashrate did not get worse. Otherwise trim further (to -75 MHz) or undo and add volts.
+bool Searcher::judgeChipTrim(float ghs, uint64_t now)
+{
+    int c = m_trimChip;
+    float e = chipErrAvg(c);
+    bool chipOk = !(m_cfg.maxChipErrPct > 0 && e > m_cfg.maxChipErrPct);
+    // "worse" = the total lost more than the clock the trim took off that one chip
+    float nominal = m_trimNow * m_cfg.stepMhz * 2.04f;   // GH/s per chip per MHz on BM1370
+    bool worse = m_trimRefGhs > 0 && ghs < (m_trimRefGhs - nominal) * 0.995f;
+    char b[48];
+    if (chipOk && !worse) {
+        snprintf(b, sizeof b, "chip %d trim %d MHz fixed it", c + 1, 25 * m_chipTrim[c]);
+        logStep(m_trial.mhz, m_trial.mv, m_liveJth, b);
+        m_trimChip = -1;
+        return false;   // judge the window normally (the trimmed chip on its own errors)
+    }
+    if (!worse && m_chipTrim[c] > -m_cfg.chipTrimMaxSteps) {
+        m_chipTrim[c]--;
+        m_trimNow++;
+        snprintf(b, sizeof b, "chip %d -25 MHz trim retest", c + 1);
+        logStep(m_trial.mhz, m_trial.mv, m_liveJth, b);
+        setNotef("Chip %d still at %.2f%% errors: trimming to %d MHz and retesting.", c + 1, e, 25 * m_chipTrim[c]);
+        beginWarmup(now);
+        return true;
+    }
+    // trim did not help (or cost hashrate): undo this clock's trims, then the voltage path
+    m_chipTrim[c] += m_trimNow;
+    if (m_chipTrim[c] > 0) m_chipTrim[c] = 0;
+    m_trimNow = 0;
+    m_trimChip = -1;
+    snprintf(b, sizeof b, worse ? "chip %d trim lost GH/s: undo" : "chip %d trim not enough: undo", c + 1);
+    logStep(m_trial.mhz, m_trial.mv, m_liveJth, b);
+    if (tempsKnown(m_lastTel) && !overLimit(m_lastTel) && !nearWall(m_lastTel) && raiseVolts(nullptr, now)) return true;
+    failPoint(worse ? "trim lost hashrate" : "weak chip — stop", now);
+    return true;
+}
+
 void Searcher::evaluate(uint64_t now)
 {
     float ghs = m_accN ? m_accGhs / m_accN : 0;
@@ -593,6 +843,7 @@ void Searcher::evaluate(uint64_t now)
     float jth = joulesPerTh(pwr, ghs);
     m_liveGhs = ghs;
     m_liveJth = jth;
+    if (m_mode == Mode::Climb && m_trimChip >= 0 && judgeChipTrim(ghs, now)) return;
     if (!stableWindow(ghs, err, rej, m_trial.mhz)) {
         const char *why = "not stable";
         if (err > m_cfg.maxErrorPct) why = "errors — stop";
@@ -600,6 +851,8 @@ void Searcher::evaluate(uint64_t now)
         else if (m_accWeak > 0) why = "weak chip — stop";
         else if (chipsBad()) why = "one chip erroring — stop";
         else if (ghs < expectedGhs(m_trial.mhz, m_cfg.chips) * kMinHashRatio) why = "hashrate low — stop";
+        // 2.0.1: error-limited only (thermal / power fail elsewhere): trim the weak chip or add volts
+        if (m_mode == Mode::Climb && tryRecover(ghs, why, now)) return;
         failPoint(why, now);
         return;
     }
@@ -631,10 +884,12 @@ OpPoint Searcher::step(const OpPoint &startIn, const Telemetry &t, uint64_t now,
         m_didTrim = false;
         // NerdOctAxe: a saved lock is only trusted when it still fits this start point
         // (voltage not above the profile, clock not above the climb ceiling).
-        if (m_lock.valid() && (m_lock.mv > start.mv || m_lock.mhz > std::max(climbCeil(), start.mhz))) {
+        m_climbMv = start.mv;
+        if (m_lock.valid() && (m_lock.mv > voltCap() || m_lock.mhz > std::max(climbCeil(), start.mhz))) {
             m_lock = SearchLock{};
             m_best = SearchLock{};
             m_lockDirty = true;
+            for (auto &c : m_chipTrim) c = 0;
         }
         if (m_lock.valid()) {
             m_trial = clamp({m_lock.mhz, m_lock.mv});
@@ -653,6 +908,7 @@ OpPoint Searcher::step(const OpPoint &startIn, const Telemetry &t, uint64_t now,
 
     m_liveGhs = t.ghs;
     if (t.ghs > 0 && t.powerW > 0) m_liveJth = joulesPerTh(t.powerW, t.ghs);
+    m_lastTel = t;
 
     // Pause while not mining (no window progress, keep the trial).
     if (!t.mining) return clamp(m_trial);
@@ -662,7 +918,7 @@ OpPoint Searcher::step(const OpPoint &startIn, const Telemetry &t, uint64_t now,
     // clock every tick. After a rollback, the new point must finish warmup first.
     if (!m_holdFail && (overLimit(t) || throttled) && m_wait != Wait::Idle) {
         const char *why = throttled ? "governor throttled" : "overheating — stop";
-        failPoint(why, now);
+        failPoint(why, now, true);
         return clamp(m_trial);
     }
 
@@ -725,7 +981,10 @@ OpPoint Searcher::step(const OpPoint &startIn, const Telemetry &t, uint64_t now,
                         failPoint("not stable", now);
                     }
                 } else {
-                    if (!m_best.valid() || ghs >= m_best.ghs * 0.98f) m_best = {m_trial.mhz, m_trial.mv, ghs, jth};
+                    if (!m_best.valid() || ghs >= m_best.ghs * 0.98f) {
+                        m_best = mk(ghs, jth);
+                        if (m_trial.mv <= m_start.mv) m_baseBest = m_best;
+                    }
                     logStep(m_trial.mhz, m_trial.mv, jth, "stable, near a limit");
                     startTrim(now, "near a limit — stop");
                 }
@@ -743,7 +1002,9 @@ SearchLock ProfileLocks::get(const AutoTune &at, Profile p)
 {
     if (!validProfile(p)) return SearchLock{};
     const AutoTune::Slot &sl = at.locks[(int) p];
-    return SearchLock{sl.mhz, sl.mv, sl.ghs, sl.jth};
+    SearchLock L{sl.mhz, sl.mv, sl.ghs, sl.jth};
+    L.trims = sl.trims;
+    return L;
 }
 
 void ProfileLocks::store(AutoTune &at, Profile p, const SearchLock &L)
@@ -752,6 +1013,7 @@ void ProfileLocks::store(AutoTune &at, Profile p, const SearchLock &L)
     AutoTune::Slot &sl = at.locks[(int) p];
     bool v = L.valid();
     sl.mhz = v ? L.mhz : 0; sl.mv = v ? L.mv : 0; sl.ghs = v ? L.ghs : 0; sl.jth = v ? L.jth : 0;
+    sl.trims = v ? L.trims : 0;
     at.lockedMhz = sl.mhz; at.lockedMv = sl.mv; at.lockedGhs = sl.ghs; at.lockedJth = sl.jth;
 }
 

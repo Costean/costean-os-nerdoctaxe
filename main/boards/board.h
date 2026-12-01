@@ -249,7 +249,8 @@ public:
         return m_overrideMv > 0 ? m_overrideMv : m_asicVoltageMillis;
     }
 
-    // Costean 1.3: EXPERIMENTAL per-chip clock trim (down only, max -50 MHz, off by default).
+    // Costean 1.3: EXPERIMENTAL per-chip clock trim (down only, off by default). Chip health
+    // trims at most -50 MHz; the 2.0.1 tuner (opt-in voltage raise) at most -75 MHz.
     // The Costean task sets the wanted trim; the power-management task applies it
     // (syncChipTrims) so only one task ever writes ASIC PLL registers.
     static constexpr int kMaxTrimChips = 16;
@@ -257,7 +258,7 @@ public:
     {
         if (chip < 0 || chip >= kMaxTrimChips) return;
         if (mhz > 0) mhz = 0;
-        if (mhz < -50) mhz = -50;
+        if (mhz < -75) mhz = -75;
         m_trimWanted[chip] = (int8_t) mhz;
     }
     int getChipTrimMhz(int chip) { return chip >= 0 && chip < kMaxTrimChips ? m_trimApplied[chip] : 0; }

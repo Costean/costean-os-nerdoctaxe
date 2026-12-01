@@ -75,7 +75,7 @@ describe('1.4 auto-tune searcher UI helpers', () => {
   });
   it('builds a patch without the firmware-owned lock or legacy fields', () => {
     const p = tunePatch({ goal: 'power', maxErrorPct: '1.5', maxRejectPct: 1, powerCap: '180', lockedMhz: 725, maxSteps: 2, holdMin: 15 }, true);
-    expect(p).toEqual({ autotune: { enabled: true, goal: 'power', maxErrorPct: 1.5, maxRejectPct: 1, powerCap: 180 } });
+    expect(p).toEqual({ autotune: { enabled: true, goal: 'power', maxErrorPct: 1.5, maxRejectPct: 1, powerCap: 180, raiseMv: false } });   // 2.0.1: the opt-in raise is always sent (off unless chosen)
     expect(tunePatch({ goal: 'efficiency', maxErrorPct: 1, maxRejectPct: 1, powerCap: 180 }, false).autotune).not.toHaveProperty('powerCap');
   });
 });

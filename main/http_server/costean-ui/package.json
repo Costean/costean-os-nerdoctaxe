@@ -1,7 +1,7 @@
 {
   "name": "costean-ui",
   "private": true,
-  "version": "2.0.0-costean.1-preview",
+  "version": "2.0.1-costean.1-preview",
   "type": "module",
   "license": "GPL-3.0-or-later",
   "description": "Costean OS web UI (NerdOctAxe Gamma) for shufps ESP-Miner-NerdQAxePlus v1.1.2 (GPL-3.0)",

@@ -52,6 +52,7 @@ void octa_fill(OctaData &d)
         d.limChip = ci.limitChip; d.limVr = ci.limitVr; d.limPow = ci.limitPower;
         d.weakMask = ci.weakMask; d.watchMask = ci.watchMask; d.trimMask = ci.trimMask;
         d.tunePhase = ci.tunePhase; d.tuneProgress = ci.tuneProgress; d.tuneMhz = ci.tuneMhz; d.tuneMv = ci.tuneMv; d.tuneJth = ci.tuneJth;
+        d.tuneRaiseOn = ci.tuneRaiseOn; d.tuneRaiseMv = ci.tuneRaiseMv;
     }
     if (STRATUM_MANAGER && STRATUM_MANAGER->isDualPool()) {
         StratumManagerDualPool *m = (StratumManagerDualPool *) STRATUM_MANAGER;

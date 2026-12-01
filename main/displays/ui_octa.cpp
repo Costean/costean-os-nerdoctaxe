@@ -160,11 +160,17 @@ uint32_t profileCol() {
 }
 // Costean 1.4 auto-tune line ("" when the searcher is off); short enough for both bottom lines
 const char *tuneLine(bool) {
-    static char b[40];
+    static char b[64];
     static const char *ph[] = {"", "TUNING", "TRIMMING", "TUNE LOCKED", "TUNE CHECK", "TUNE BACKOFF"};
     if (D.tunePhase == 0 || D.tunePhase > 5 || D.tuneMhz <= 0) return "";
-    if (D.tunePhase == 1 || D.tunePhase == 2) snprintf(b, sizeof b, "%s %d/%d %d%%", ph[D.tunePhase], D.tuneMhz, D.tuneMv, D.tuneProgress);
-    else snprintf(b, sizeof b, "%s %d/%d", ph[D.tunePhase], D.tuneMhz, D.tuneMv);
+    // Costean 2.0.1: "+20mV" when the opt-in raise lifted the trial above the profile voltage
+    char up[24] = "";
+    if (D.tuneRaiseMv > 0) snprintf(up, sizeof up, " +%dmV", D.tuneRaiseMv > 999 ? 999 : D.tuneRaiseMv);
+    // (raised: shorter phase names so the line still fits beside the P1 sparkline)
+    static const char *phUp[] = {"", "TUNING", "TRIMMING", "LOCKED", "CHECK", "BACKOFF"};
+    const char *name = up[0] ? phUp[D.tunePhase] : ph[D.tunePhase];
+    if (D.tunePhase == 1 || D.tunePhase == 2) snprintf(b, sizeof b, "%s %d/%d%s %d%%", name, D.tuneMhz, D.tuneMv, up, D.tuneProgress);
+    else snprintf(b, sizeof b, "%s %d/%d%s", name, D.tuneMhz, D.tuneMv, up);
     return b;
 }
 // status banner (text, colour)
@@ -386,7 +392,11 @@ void draw3(lv_event_t *e) {
         rect(dc, 314 - tw(F_XS, s, 1) - 14, 154, 6, 6, C_RED, 255, 3);
         text(dc, 310, 152, s, F_XS, C_RED, 2, 0, 1);
     } else {
-        snprintf(s, sizeof s, "HOTTEST %.1f C", hot); text(dc, 310, 152, s, F_XS, tempCol(hot, limChip()), 2, 0, 1);
+        // Costean 2.0.1: no per-chip sensors (rev 3.1: all 0) -> show the board/ASIC sensor the limits use
+        if (hot > 0) snprintf(s, sizeof s, "HOTTEST %.1f C", hot);
+        else if (D.asicT > 0) { hot = D.asicT; snprintf(s, sizeof s, "BOARD %.1f C", hot); }
+        else snprintf(s, sizeof s, "TEMP -- C");
+        text(dc, 310, 152, s, F_XS, tempCol(hot, limChip()), 2, 0, 1);
     }
 }
 
